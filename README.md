@@ -1,4 +1,4 @@
-<img width="1500" height="510" alt="readme cover" src="https://github.com/user-attachments/assets/3c7438c1-4c32-4d95-92ac-23cf819ff27d" />
+<img width="1500" height="510" alt="ascending-spider-github-banner" src="https://github.com/user-attachments/assets/817c3772-4288-4f8d-8fdb-0a71c507612c" />
 
 ---
 
