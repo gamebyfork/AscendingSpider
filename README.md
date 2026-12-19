@@ -31,7 +31,7 @@ Linux builds include the .NET runtime, SDL2, and OpenAL and require glibc 2.28 o
 
 ## Build from source
 
-Install the .NET 10 SDK. On Windows, use PowerShell 7 to create the release packages.
+Install the .NET 10 SDK and Inno Setup 7. On Windows, use PowerShell 7 to create the release packages.
 
 ```powershell
 dotnet restore .\AscendingSpider.slnx

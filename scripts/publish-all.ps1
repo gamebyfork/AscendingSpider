@@ -444,7 +444,7 @@ Categories=Game;CardGame;
 function New-WindowsInstaller {
     param(
         [Parameter(Mandatory = $true)]
-        [string]$PortableArchive,
+        [string]$PublishDirectory,
 
         [Parameter(Mandatory = $true)]
         [string]$InstallerPath,
@@ -453,63 +453,28 @@ function New-WindowsInstaller {
         [string]$PackageVersion
     )
 
-    $compilerCandidates = @(
-        (Join-Path $env:WINDIR "Microsoft.NET/Framework64/v4.0.30319/csc.exe"),
-        (Join-Path $env:WINDIR "Microsoft.NET/Framework/v4.0.30319/csc.exe")
+    $compiler = Join-Path ${env:ProgramFiles} "Inno Setup 7/ISCC.exe"
+    if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) {
+        throw "Inno Setup 7 compiler was not found: $compiler"
+    }
+
+    if (-not (Test-Path -LiteralPath $PublishDirectory -PathType Container)) {
+        throw "Windows publish directory is missing: $PublishDirectory"
+    }
+
+    $scriptPath = Join-Path $repoRoot "scripts/windows-installer/AscendingSpider.iss"
+    $compilerArgs = @(
+        "--quiet-progress",
+        "--define=MyAppVersion=$PackageVersion",
+        "--define=PublishDir=$PublishDirectory",
+        "--output-dir=$releaseRoot",
+        "--output-filename=$([IO.Path]::GetFileNameWithoutExtension($InstallerPath))",
+        $scriptPath
     )
-    $compiler = $compilerCandidates |
-        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
-        Select-Object -First 1
-    if (-not $compiler) {
-        throw "The Windows .NET Framework compiler is unavailable."
-    }
 
-    $stage = Join-Path $releaseRoot ".windows-installer-stage"
-    Assert-ReleasePath -Path $stage
-    if (Test-Path -LiteralPath $stage) {
-        Remove-Item -LiteralPath $stage -Recurse -Force
-    }
-    New-Item -ItemType Directory -Force -Path $stage | Out-Null
-
-    try {
-        $source = Join-Path $repoRoot "scripts/windows-installer/WindowsInstaller.cs"
-        $stagedInstaller = Join-Path $stage "AscendingSpiderInstaller.exe"
-        $parsedVersion = [version]$PackageVersion
-        $assemblyVersion = if ($parsedVersion.Revision -lt 0) {
-            "$($parsedVersion).0"
-        }
-        else {
-            $parsedVersion.ToString()
-        }
-        $assemblyInfo = Join-Path $stage "AssemblyVersionInfo.cs"
-        $assemblyInfoText = @"
-[assembly: System.Reflection.AssemblyVersion("$assemblyVersion")]
-[assembly: System.Reflection.AssemblyFileVersion("$assemblyVersion")]
-[assembly: System.Reflection.AssemblyInformationalVersion("$PackageVersion")]
-"@
-        [IO.File]::WriteAllText($assemblyInfo, $assemblyInfoText, [Text.UTF8Encoding]::new($false))
-        $compilerArgs = @(
-            "/nologo",
-            "/target:winexe",
-            "/platform:x64",
-            "/out:$stagedInstaller",
-            "/resource:$PortableArchive,AscendingSpider.Payload.zip",
-            "/reference:System.IO.Compression.dll",
-            $source,
-            $assemblyInfo
-        )
-
-        & $compiler @compilerArgs
-        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stagedInstaller -PathType Leaf)) {
-            throw "The Windows installer compiler failed (exit code $LASTEXITCODE)."
-        }
-
-        Copy-Item -LiteralPath $stagedInstaller -Destination $InstallerPath -Force
-    }
-    finally {
-        if (Test-Path -LiteralPath $stage) {
-            Remove-Item -LiteralPath $stage -Recurse -Force
-        }
+    & $compiler @compilerArgs
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $InstallerPath -PathType Leaf)) {
+        throw "Inno Setup failed to create the Windows installer (exit code $LASTEXITCODE)."
     }
 
     Write-Host "Windows installer created: $InstallerPath" -ForegroundColor Green
@@ -654,7 +619,7 @@ function Publish-Runtime {
             -CompressionLevel Optimal
 
         New-WindowsInstaller `
-            -PortableArchive $archive `
+            -PublishDirectory $output `
             -InstallerPath $installer `
             -PackageVersion $Version
     }
