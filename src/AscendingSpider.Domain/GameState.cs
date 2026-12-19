@@ -21,10 +21,14 @@ public class GameState
     
     public GameMode Mode { get; }
     public int EndlessLoops { get; set; }
+    public int SuitCount { get; set; } = 1;
+    public int DealSeed { get; set; }
+    public IReadOnlyList<Move> CertifiedSolution { get; set; } = Array.Empty<Move>();
+    public int CertifiedSolutionIndex { get; set; }
 
     public GameState(GameMode mode = GameMode.Standard, Suit selectedSuit = Suit.Spades)
     {
-        // Every game uses one selected suit.
+        // The selected suit also determines the suit palette for multi-suit deals.
         SelectedSuit = Enum.IsDefined(typeof(Suit), selectedSuit) ? selectedSuit : Suit.Spades;
         Mode = mode;
         
@@ -43,12 +47,16 @@ public class GameState
             NextCardId = NextCardId,
             FaceDownPerColumn = FaceDownPerColumn,
             EndlessLoops = EndlessLoops,
+            SuitCount = SuitCount,
+            DealSeed = DealSeed,
         };
 
         for (int i = 0; i < 10; i++)
             copy.Tableau[i] = Tableau[i].Clone();
             
         copy.Stock.AddRange(Stock);
+        copy.CertifiedSolution = CertifiedSolution;
+        copy.CertifiedSolutionIndex = CertifiedSolutionIndex;
         
         return copy;
     }

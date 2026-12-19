@@ -31,35 +31,40 @@ public partial class Game1
         // A legal move may still be part of a closed cycle. Search all reachable
         // arrangements for an irreversible advance instead of treating every
         // rearrangement as evidence that the game remains playable.
-        string key = GameEngine.GetReachabilityKey(_gameState);
-        if (!string.Equals(key, _progressCheckKey, StringComparison.Ordinal))
+        if (_progressCheckDirty)
         {
-            _progressCheckCancellation?.Cancel();
-            _progressCheckCancellation?.Dispose();
-
-            _progressCheckKey = key;
-            _progressCheckResult = ProgressReachability.Unknown;
-            var cancellation = new CancellationTokenSource();
-            _progressCheckCancellation = cancellation;
-            var snapshot = _gameState.Clone();
-            // Do not pass the token to Task.Run: if it is cancelled before the
-            // delegate starts, Task.Run would create a Canceled task whose
-            // GetAwaiter().GetResult() throws. Cancellation is handled inside
-            // CheckReachableProgress as the ordinary Unknown result instead.
-            _progressCheckTask = Task.Run(() =>
+            _progressCheckDirty = false;
+            string key = GameEngine.GetReachabilityKey(_gameState);
+            if (!string.Equals(key, _progressCheckKey, StringComparison.Ordinal))
             {
-                try
+                _progressCheckCancellation?.Cancel();
+                _progressCheckCancellation?.Dispose();
+
+                _progressCheckKey = key;
+                _progressCheckResult = ProgressReachability.Unknown;
+                var cancellation = new CancellationTokenSource();
+                CancellationToken cancellationToken = cancellation.Token;
+                _progressCheckCancellation = cancellation;
+                var snapshot = _gameState.Clone();
+                // Do not pass the token to Task.Run: if it is cancelled before the
+                // delegate starts, Task.Run would create a Canceled task whose
+                // GetAwaiter().GetResult() throws. Cancellation is handled inside
+                // CheckReachableProgress as the ordinary Unknown result instead.
+                _progressCheckTask = Task.Run(() =>
                 {
-                    return GameEngine.CheckReachableProgress(
-                        snapshot, 50_000, cancellation.Token);
-                }
-                catch (OperationCanceledException)
-                {
-                    // Defensive fallback: cancellation must never be interpreted
-                    // as a dead end or escape onto the game/update thread.
-                    return ProgressReachability.Unknown;
-                }
-            });
+                    try
+                    {
+                        return GameEngine.CheckReachableProgress(
+                            snapshot, 50_000, cancellationToken);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        // Defensive fallback: cancellation must never be interpreted
+                        // as a dead end or escape onto the game/update thread.
+                        return ProgressReachability.Unknown;
+                    }
+                });
+            }
         }
 
         if (_progressCheckTask != null && _progressCheckTask.IsCompleted)
@@ -89,6 +94,8 @@ public partial class Game1
         return _progressCheckResult == ProgressReachability.DeadEnd;
     }
 
+    private void MarkProgressCheckDirty() => _progressCheckDirty = true;
+
     private void TryPickUpCard(Point mousePoint)
     {
         for (int col = 0; col < 10; col++) { var pile = _gameState.Tableau[col]; for (int i = pile.Count - 1; i >= 0; i--) { if (_hiddenCards.Contains((col, i))) continue; var pos = GetCardPosition(col, i); if (new Rectangle(pos.X - HitboxPaddingX, pos.Y, CardWidth + HitboxPaddingX * 2, CardHeight).Contains(mousePoint)) { 
@@ -116,6 +123,8 @@ public partial class Game1
                         stateBefore.Tableau[col].TopCard);
                 bool success = GameEngine.TryMove(_gameState, _dragFromColumn, _dragFromIndex, col);
                 if (success) {
+                    AdvanceCertifiedSolution(new Move(_dragFromColumn, _dragFromIndex, col));
+                    MarkProgressCheckDirty();
                     ClearHintState();
                     _undoStack.Add(stateBefore); 
                     if (_undoStack.Count > 30) _undoStack.RemoveAt(0);
@@ -240,6 +249,7 @@ public partial class Game1
         _undoStack.RemoveAt(_undoStack.Count - 1);
         var currentState = _gameState;
         _gameState = prevState;
+        MarkProgressCheckDirty();
         if (_gameState.Mode != GameMode.Blitz || _gameTimeSeconds > 0)
             _isGameActive = true;
         _winHandled = false;

@@ -522,9 +522,21 @@ public sealed class SpiderSolver
 
     public HintSearchResult FindBestHintInstant(GameState state, Move? previousHint = null)
     {
+        IReadOnlyList<HintSearchResult> candidates = FindInstantHintCandidates(state, previousHint);
+        return candidates.Count > 0 ? candidates[0] : NoHint(0);
+    }
+
+    /// <summary>
+    /// Returns distinct useful one-ply hints. If only neutral moves remain and
+    /// a stock deal is legal, the stock deal is the only recommendation.
+    /// </summary>
+    public IReadOnlyList<HintSearchResult> FindInstantHintCandidates(
+        GameState state,
+        Move? previousHint = null)
+    {
         ArgumentNullException.ThrowIfNull(state);
         if (state.IsWon)
-            return NoHint(0);
+            return Array.Empty<HintSearchResult>();
 
         int baseFaceDown = CountFaceDownCards(state);
         int baseTableauCards = CountTableauCards(state);
@@ -596,14 +608,16 @@ public sealed class SpiderSolver
             candidates.Add(new InstantHintCandidate(move, score, productive, reversePenalty, key));
         }
 
-        // Keep only the best destination when the same card/run can be placed
-        // on multiple identical ranks with the same suit relationship. This
-        // prevents repeated hints such as the same 10 moving between two 9s.
-        List<InstantHintCandidate> productiveCandidates = candidates
-            .Where(candidate => candidate.IsProductive)
+        // Keep only the best destination when the same card/run has equivalent
+        // rank and suit options.
+        List<InstantHintCandidate> uniqueCandidates = candidates
             .GroupBy(candidate => candidate.AlternativeKey)
             .Select(group => group.OrderByDescending(candidate => candidate.Score).First())
             .OrderByDescending(candidate => candidate.Score)
+            .ToList();
+
+        List<InstantHintCandidate> productiveCandidates = uniqueCandidates
+            .Where(candidate => candidate.IsProductive)
             .ToList();
 
         // Avoid immediate back-and-forth. If that would remove every useful
@@ -616,26 +630,29 @@ public sealed class SpiderSolver
 
         if (preferred.Count > 0)
         {
-            InstantHintCandidate best = preferred[0];
-            return new HintSearchResult(true, best.Move, -best.Score, candidates.Count);
+            return preferred
+                .Select(candidate => new HintSearchResult(
+                    true, candidate.Move, -candidate.Score, candidates.Count))
+                .ToArray();
         }
 
         // If all tableau moves are neutral shuffles, prefer the stock deal.
         if (stockAvailable)
-            return new HintSearchResult(true, new Move(-1, -1, -1), 0, candidates.Count + 1);
+        {
+            return new[]
+            {
+                new HintSearchResult(true, new Move(-1, -1, -1), 0, candidates.Count + 1)
+            };
+        }
 
         // No stock is available. Pick the least bad legal move rather than
         // showing nothing when the player still has to rearrange cards.
-        if (candidates.Count > 0)
-        {
-            InstantHintCandidate best = candidates
-                .OrderBy(candidate => candidate.ReversePenalty >= 450 ? 1 : 0)
-                .ThenByDescending(candidate => candidate.Score)
-                .First();
-            return new HintSearchResult(true, best.Move, -best.Score, candidates.Count);
-        }
-
-        return NoHint(0);
+        return uniqueCandidates
+            .OrderBy(candidate => candidate.ReversePenalty >= 450 ? 1 : 0)
+            .ThenByDescending(candidate => candidate.Score)
+            .Select(candidate => new HintSearchResult(
+                true, candidate.Move, -candidate.Score, candidates.Count))
+            .ToArray();
     }
 
     public HintSearchResult FindBestHint(
@@ -845,7 +862,6 @@ public sealed class SpiderSolver
 
             if (!rootsByHash.TryGetValue(candidate.Hash, out HintRoot? existing)
                 || existing is null
-                || existing is null
                     || root.InitialScore < existing.InitialScore)
             {
                 rootsByHash[candidate.Hash] = root;
@@ -979,7 +995,6 @@ public sealed class SpiderSolver
 
                         if (!nextByHash.TryGetValue(hash, out HintNode? existing)
                             || existing is null
-                            || existing is null
                                     || candidate.Heuristic < existing.Heuristic)
                         {
                             nextByHash[hash] = candidate;
@@ -1076,12 +1091,19 @@ public sealed class SpiderSolver
             int minValue = alternatives.Min(candidate => candidate.ImmediateValue);
             int maxValue = alternatives.Max(candidate => candidate.ImmediateValue);
 
-            // Destinations are treated as equivalent only when their immediate
-            // tactical impact is close. A clearly better target remains eligible.
+            // Keep the best equivalent destination; retain clearly better options.
             if (maxValue - minValue <= 24)
             {
+                HintCandidate best = alternatives
+                    .OrderByDescending(candidate => candidate.ImmediateValue)
+                    .ThenBy(candidate => candidate.Heuristic)
+                    .First();
+
                 foreach (HintCandidate candidate in alternatives)
-                    ambiguous.Add(candidate.Move);
+                {
+                    if (candidate.Move != best.Move)
+                        ambiguous.Add(candidate.Move);
+                }
             }
         }
 

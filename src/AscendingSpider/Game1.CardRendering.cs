@@ -112,4 +112,49 @@ public partial class Game1
         if (darken < 1.0f) _spriteBatch.Draw(_hintMask, rect, Color.Black * (1.0f - darken));
     }
 
+    private void DrawSuitChoiceCard(Suit suit, Rectangle rect, bool isHovered, GameTime gameTime)
+    {
+        ThemePalette palette = GetThemePalette();
+        float cardScaleX = rect.Width / (float)CardWidth;
+        float cardScaleY = rect.Height / (float)CardHeight;
+        float cardScale = MathF.Min(cardScaleX, cardScaleY);
+        DrawCardShadow(rect, isHovered ? 0.9f : 0.68f);
+        _spriteBatch.Draw(_hintMask, rect, palette.CardFace);
+
+        Color suitColor = suit is Suit.Hearts or Suit.Diamonds
+            ? (palette.IsDark ? Color.Crimson : Color.Red)
+            : Color.Black;
+        string suitSymbol = GetSuitSymbol(suit);
+        Vector2 suitMeasure = _fontSuitLarge.MeasureString(suitSymbol);
+        float symbolScale = Math.Min(1.15f * cardScale,
+            Math.Min((rect.Width - 18f * cardScale) / Math.Max(1f, suitMeasure.X),
+                     (rect.Height - 28f * cardScale) / Math.Max(1f, suitMeasure.Y)));
+        Vector2 symbolSize = suitMeasure * symbolScale;
+        Vector2 symbolPosition = new Vector2(
+            rect.X + (rect.Width - symbolSize.X) / 2f,
+            rect.Y + (rect.Height - symbolSize.Y) / 2f);
+        _spriteBatch.DrawString(_fontSuitLarge, suitSymbol, symbolPosition, suitColor,
+            0f, Vector2.Zero, symbolScale, SpriteEffects.None, 0f);
+
+        float cornerScale = _fontScale * cardScale;
+        _spriteBatch.DrawString(_font, "A",
+            new Vector2(rect.X + 8f * cardScale, rect.Y + 4f * cardScale),
+            suitColor, 0f, Vector2.Zero, cornerScale, SpriteEffects.None, 0f);
+        Vector2 cornerSuitSize = suitMeasure * (0.25f * cardScale);
+        _spriteBatch.DrawString(_fontSuit, suitSymbol,
+            new Vector2(rect.Right - 8f * cardScale - cornerSuitSize.X,
+                        rect.Y + 4f * cardScale),
+            suitColor, 0f, Vector2.Zero, 0.25f * cardScale, SpriteEffects.None, 0f);
+
+        if (isHovered)
+        {
+            float pulse = (float)Math.Sin(gameTime.TotalGameTime.TotalSeconds * 6f) * 0.5f + 0.5f;
+            _spriteBatch.Draw(_borderYellow3, rect, Color.LightGoldenrodYellow * (0.5f + 0.5f * pulse));
+        }
+        else
+        {
+            _spriteBatch.Draw(_borderBlack2, rect, new Color((byte)36, (byte)47, (byte)42, (byte)150));
+        }
+    }
+
 }

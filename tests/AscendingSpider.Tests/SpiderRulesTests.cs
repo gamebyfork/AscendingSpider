@@ -126,4 +126,15 @@ public sealed class SpiderRulesTests
 
         Assert.False(GameRules.HasCompleteSequence(descending));
     }
+
+    [Fact]
+    public void CompleteSequenceCannotIncludeFaceDownCards()
+    {
+        var pile = new Pile();
+        for (int rank = 1; rank <= 12; rank++)
+            pile.AddFaceDown(new Card(Suit.Spades, (Rank)rank));
+        pile.AddFaceUp(new Card(Suit.Spades, Rank.King));
+
+        Assert.False(GameRules.HasCompleteSequence(pile));
+    }
 }

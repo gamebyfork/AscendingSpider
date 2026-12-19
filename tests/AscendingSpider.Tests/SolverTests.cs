@@ -9,14 +9,14 @@ public class SolverTests
     [Fact]
     public void Solver_Can_Solve_OneSuit_Game()
     {
-        var rng = new Random(123); // Фиксированный сид для повторяемости
+        var rng = new Random(123); // Fixed seed for repeatability.
         var state = DeckFactory.Deal(faceDownPerColumn: 5, rng);
         
         var solver = new SpiderSolver();
-        // Даём лимит в 10 000 состояний для быстрого теста
+        // Keep the search bounded for a quick test.
         var (isSolvable, solution) = solver.Solve(state, maxStatesToCheck: 10_000);
 
-        // Если решение найдено, проверяем, что оно валидное
+        // Replay any solution to verify each move and the final state.
         if (isSolvable)
         {
             var simState = state.Clone();

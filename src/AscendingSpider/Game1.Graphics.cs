@@ -209,7 +209,7 @@ public partial class Game1
     {
         ThemePalette palette = GetThemePalette();
         var buttons = new List<UIButton> {
-            _btnNewGame, _btnContinue, _btnAchievements, _btnLeaderboard, _btnSettings, _btnExit, _btnStart, _btnBackNewGame, _btnBackSettings, _btnBackAchievements, _btnBackLeaderboard,
+            _btnNewGame, _btnContinue, _btnAchievements, _btnLeaderboard, _btnSettings, _btnExit, _btnStart, _btnBackNewGame, _btnBackSuitChoice, _btnBackSettings, _btnBackAchievements, _btnBackLeaderboard,
             _btnInGameMenu, _btnUndo, _btnHint, _btnWinRestart, _btnWinMenu, _btnStuckUndo, _btnStuckRestart, _btnStuckMenu,
             _btnPauseResume, _btnPauseRestart, _btnPauseSettings, _btnPauseMainMenu, _btnResetStats
         };

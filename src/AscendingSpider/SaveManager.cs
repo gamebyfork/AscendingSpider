@@ -84,19 +84,39 @@ public static class SaveManager
             SelectedSuit = (int)state.SelectedSuit,
             Mode = (int)state.Mode,
             EndlessLoops = state.EndlessLoops,
+            SuitCount = state.SuitCount,
+            DealSeed = state.DealSeed,
+            CertifiedSolution = state.CertifiedSolution.Select(move => new MoveDto
+            {
+                FromColumn = move.FromColumn,
+                FromIndex = move.FromIndex,
+                ToColumn = move.ToColumn
+            }).ToList(),
+            CertifiedSolutionIndex = state.CertifiedSolutionIndex,
             FaceDownPerColumn = faceDownPerColumn,
             CompletedSequences = state.CompletedSequences,
             TotalCompletedSequences = state.TotalCompletedSequences,
             NextCardId = state.NextCardId,
             CurrentGameTime = currentGameTime,
-            Stock = state.Stock.Select(c => new CardDto { Rank = (int)c.Rank, Id = c.Id }).ToList(),
+            Stock = state.Stock.Select(c => new CardDto
+            {
+                Rank = (int)c.Rank,
+                Id = c.Id,
+                Suit = (int)c.Suit
+            }).ToList(),
             Tableau = state.Tableau.Select(p => 
             {
                 var list = new List<CardDto>();
                 for (int i = 0; i < p.Count; i++)
                 {
                     var c = p.Cards[i];
-                    list.Add(new CardDto { Rank = (int)c.Rank, Id = c.Id, IsFaceDown = i < p.FaceDownCount });
+                    list.Add(new CardDto
+                    {
+                        Rank = (int)c.Rank,
+                        Id = c.Id,
+                        Suit = (int)c.Suit,
+                        IsFaceDown = i < p.FaceDownCount
+                    });
                 }
                 return list;
             }).ToList()
@@ -125,34 +145,53 @@ public static class SaveManager
                 : GameMode.Standard;
             var state = new GameState(mode, selectedSuit);
             state.CompletedSequences = Math.Max(0, data.CompletedSequences);
-            // The current game uses one selected suit.
             state.EndlessLoops = data.EndlessLoops;
-            // Current one-suit saves use 2/3/5 hidden cards. Preserve these
-            // values for current and unversioned one-suit saves; older layouts
-            // retain their difficulty migration.
-            state.FaceDownPerColumn = data.SaveVersion >= 1
-                || (data.SuitCount <= 1 && (data.FaceDownPerColumn is 2 or 3 or 5))
-                ? (data.FaceDownPerColumn is 2 or 3 or 5 ? data.FaceDownPerColumn : 3)
-                : data.FaceDownPerColumn switch
+            bool mergeLegacyFourSuitDeal = data.SaveVersion >= 3 && data.SuitCount == 4;
+            state.SuitCount = data.SaveVersion >= 3
+                && data.SuitCount is 1 or 2 or 4
+                    ? (mergeLegacyFourSuitDeal ? 2 : data.SuitCount)
+                    : 1;
+            state.DealSeed = data.SaveVersion >= 3 ? data.DealSeed : 0;
+            if (!mergeLegacyFourSuitDeal
+                && data.SaveVersion >= 4
+                && data.CertifiedSolution != null)
+            {
+                state.CertifiedSolution = data.CertifiedSolution.Select(move =>
+                    new Move(move.FromColumn, move.FromIndex, move.ToColumn)).ToArray();
+                state.CertifiedSolutionIndex = Math.Clamp(
+                    data.CertifiedSolutionIndex, 0, state.CertifiedSolution.Count);
+            }
+
+            if (data.SaveVersion >= 1
+                     || (data.SuitCount <= 1 && (data.FaceDownPerColumn is 2 or 3 or 5)))
+            {
+                state.FaceDownPerColumn = data.FaceDownPerColumn is 2 or 3 or 5
+                    ? data.FaceDownPerColumn
+                    : 3;
+            }
+            else
+            {
+                state.FaceDownPerColumn = data.FaceDownPerColumn switch
                 {
-                    2 => 2, // previous two-suit Easy
-                    3 => 2, // previous one-suit Easy
-                    4 => 5, // previous two-suit Hard
-                    5 => 3, // previous one-suit Medium
-                    7 => 5, // previous one-suit Hard
+                    2 => 2,
+                    3 => 2,
+                    4 => 5,
+                    5 => 3,
+                    7 => 5,
                     _ => 3
                 };
+            }
 
-            // Normalize all cards from legacy multi-suit saves to the selected
-            // suit so old checkpoints obey the current single-suit rules.
             foreach (var c in data.Stock ?? new List<CardDto>())
-                state.Stock.Add(new Card(selectedSuit, (Rank)c.Rank, c.Id));
+                state.Stock.Add(new Card(GetCardSuit(
+                    c, data.SaveVersion, selectedSuit, mergeLegacyFourSuitDeal), (Rank)c.Rank, c.Id));
 
             for (int i = 0; i < Math.Min(10, data.Tableau?.Count ?? 0); i++)
             {
                 foreach (var c in data.Tableau[i] ?? new List<CardDto>())
                 {
-                    var card = new Card(selectedSuit, (Rank)c.Rank, c.Id);
+                    var card = new Card(GetCardSuit(
+                        c, data.SaveVersion, selectedSuit, mergeLegacyFourSuitDeal), (Rank)c.Rank, c.Id);
                     if (c.IsFaceDown) state.Tableau[i].AddFaceDown(card);
                     else state.Tableau[i].AddFaceUp(card);
                 }
@@ -186,6 +225,27 @@ public static class SaveManager
         if (File.Exists(ProgressPath)) File.Delete(ProgressPath);
     }
 
+    private static Suit GetCardSuit(
+        CardDto card,
+        int saveVersion,
+        Suit fallback,
+        bool mergeLegacyFourSuitDeal)
+    {
+        if (saveVersion < 3 || card.Suit is not int suitValue
+            || !Enum.IsDefined(typeof(Suit), suitValue))
+        {
+            return fallback;
+        }
+
+        if (!mergeLegacyFourSuitDeal)
+            return (Suit)suitValue;
+
+        int relativeSuit = (suitValue - (int)fallback + 4) % 4;
+        return relativeSuit < 2
+            ? fallback
+            : (Suit)(((int)fallback + 1) % 4);
+    }
+
     public static void AddScore(GameMode mode, double timeTaken)
     {
         if (mode == GameMode.Standard)
@@ -205,12 +265,15 @@ public static class SaveManager
 
 public class SaveData
 {
-    public const int CurrentVersion = 2;
+    public const int CurrentVersion = 4;
 
     public int SaveVersion { get; set; } = 0;
-    // Read-only compatibility field for difficulty migration from old saves.
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
     public int SuitCount { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int DealSeed { get; set; }
+    public List<MoveDto> CertifiedSolution { get; set; } = new();
+    public int CertifiedSolutionIndex { get; set; }
     public bool? UsedUndoThisGame { get; set; }
     public bool? UsedHintThisGame { get; set; }
     public int? SelectedSuit { get; set; }
@@ -226,9 +289,18 @@ public class SaveData
     public List<List<CardDto>> Tableau { get; set; } = new();
 }
 
+public class MoveDto
+{
+    public int FromColumn { get; set; }
+    public int FromIndex { get; set; }
+    public int ToColumn { get; set; }
+}
+
 public class CardDto
 {
     public int Rank { get; set; }
     public int Id { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? Suit { get; set; }
     public bool IsFaceDown { get; set; }
 }

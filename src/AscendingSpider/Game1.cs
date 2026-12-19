@@ -13,7 +13,7 @@ using AscendingSpider.Domain;
 
 namespace AscendingSpider;
 
-public enum GameScreen { MainMenu, NewGameSetup, Settings, Playing, Generating, Achievements, Paused, Leaderboard }
+public enum GameScreen { MainMenu, NewGameSetup, SuitChoice, Settings, Playing, Generating, Achievements, Paused, Leaderboard }
 public enum HintState { None, ShowSource, ShowTarget }
 // Keep Classic=0 and Dark=1 so existing settings.json values remain valid.
 public enum Theme { Classic = 0, Dark = 1, Ocean = 2, Burgundy = 3, Sand = 4 }
@@ -80,9 +80,9 @@ public partial class Game1 : Game
     // Main-menu hover help: the tooltip animates independently of the menu buttons.
     private bool _infoIconHovered;
     private float _infoTooltipProgress;
-    private UIButton _btnStart = null!, _btnBackNewGame = null!, _btnBackSettings = null!, _btnBackAchievements = null!, _btnBackLeaderboard = null!;
+    private UIButton _btnStart = null!, _btnBackNewGame = null!, _btnBackSuitChoice = null!, _btnBackSettings = null!, _btnBackAchievements = null!, _btnBackLeaderboard = null!;
     private UIButton _btnResetStats = null!;
-    private UISelector _selectorSuit = null!, _selectorDifficulty = null!, _selectorLanguage = null!, _selectorTableStyle = null!, _selectorCardBack = null!, _selectorMode = null!;
+    private UISelector _selectorSuitCount = null!, _selectorDifficulty = null!, _selectorLanguage = null!, _selectorTableStyle = null!, _selectorCardBack = null!, _selectorMode = null!;
     private UISlider _sliderVolume = null!;
     
     private UIButton _btnInGameMenu = null!;
@@ -124,8 +124,12 @@ public partial class Game1 : Game
     private bool _usedHintThisGame = false;
     private bool _winHandled = false;
     private int _currentDifficulty = 0;
+    private readonly float[] _suitChoiceHover = new float[4];
+    private int _hoveredSuitChoice = -1;
 
     private Task<GameState>? _dealGenerationTask = null;
+    private CancellationTokenSource? _dealGenerationCancellation;
+    private string _generationErrorKey = string.Empty;
 
     // Dead-end reachability is evaluated once per distinct board position on a
     // worker thread. This avoids freezing the MonoGame update loop on complex
@@ -134,6 +138,8 @@ public partial class Game1 : Game
     private Task<ProgressReachability>? _progressCheckTask;
     private CancellationTokenSource? _progressCheckCancellation;
     private ProgressReachability _progressCheckResult = ProgressReachability.Unknown;
+    // Rebuild the canonical board key only after a game-state change.
+    private bool _progressCheckDirty = true;
 
     private bool _confirmReset = false;
     private float _resetConfirmTimer = 0f;
@@ -279,11 +285,14 @@ public partial class Game1 : Game
         _btnSettings = new UIButton { TextKey = "Settings", OnClick = () => { _returnScreen = GameScreen.MainMenu; _currentScreen = GameScreen.Settings; } };
         _btnExit = new UIButton { TextKey = "Exit", OnClick = () => Exit() };
         
-        _selectorSuit = new UISelector(new Rectangle(560, 245, 380, 72), "Suit", new List<string> { "Hearts", "Clubs", "Spades", "Diamonds" }) { SelectedIndex = (int)Suit.Spades };
-        _selectorDifficulty = new UISelector(new Rectangle(560, 365, 380, 72), "Difficulty", new List<string> { "Easy", "Medium", "Hard" });
-        _selectorMode = new UISelector(new Rectangle(560, 485, 380, 72), "Mode", new List<string> { "Standard", "Blitz", "Endless" });
-        _btnStart = new UIButton { Rect = new Rectangle(625, 610, 250, 65), TextKey = "Start", OnClick = () => { StartNewGame(); } };
-        _btnBackNewGame = new UIButton { Rect = new Rectangle(625, 710, 250, 65), TextKey = "Back", OnClick = () => { _currentScreen = GameScreen.MainMenu; } };
+        _selectorSuitCount = new UISelector(new Rectangle(560, 305, 380, 62), "Suits", new List<string> { "1Suit", "2Suits" });
+        _selectorDifficulty = new UISelector(new Rectangle(560, 405, 380, 62), "Difficulty", new List<string> { "Easy", "Medium", "Hard" });
+        _selectorMode = new UISelector(new Rectangle(560, 505, 380, 62), "Mode", new List<string> { "Standard", "Blitz", "Endless" });
+        _selectorMode.OnChanged = _ => UpdateSuitCountControl();
+        _selectorSuitCount.OnChanged = _ => UpdateSuitCountControl();
+        _btnStart = new UIButton { Rect = new Rectangle(625, 615, 250, 58), TextKey = "Start", OnClick = () => ContinueFromNewGameSetup() };
+        _btnBackNewGame = new UIButton { Rect = new Rectangle(625, 715, 250, 58), TextKey = "Back", OnClick = () => { _generationErrorKey = string.Empty; _currentScreen = GameScreen.MainMenu; } };
+        _btnBackSuitChoice = new UIButton { Rect = new Rectangle(625, 655, 250, 58), TextKey = "Back", OnClick = () => _currentScreen = GameScreen.NewGameSetup };
 
         _selectorLanguage = new UISelector(new Rectangle(510, 205, 480, 68), "Language", new List<string> { "Русский", "English", "Español", "中文", "日本語" });
         _selectorLanguage.SelectedIndex = Localization.Language switch { "EN" => 1, "ES" => 2, "ZH" => 3, "JA" => 4, _ => 0 };
@@ -340,11 +349,11 @@ public partial class Game1 : Game
         _btnWinMenu = new UIButton { Rect = new Rectangle(625, 585, 250, 68), TextKey = "Menu", OnClick = () => { SaveManager.DeleteSave(); UpdateContinueButton(); _currentScreen = GameScreen.MainMenu; } };
 
         _btnStuckUndo = new UIButton { Rect = new Rectangle(500, 560, 225, 68), TextKey = "Undo", OnClick = () => PerformUndo() };
-        _btnStuckRestart = new UIButton { Rect = new Rectangle(775, 560, 225, 68), TextKey = "Restart", OnClick = () => { SaveManager.DeleteSave(); UpdateContinueButton(); StartNewGame(); } };
+        _btnStuckRestart = new UIButton { Rect = new Rectangle(775, 560, 225, 68), TextKey = "Restart", OnClick = () => RestartCurrentDeal() };
         _btnStuckMenu = new UIButton { Rect = new Rectangle(625, 660, 250, 68), TextKey = "Menu", OnClick = () => { SaveManager.DeleteSave(); UpdateContinueButton(); _currentScreen = GameScreen.MainMenu; } };
 
         _btnPauseResume = new UIButton { Rect = new Rectangle(625, 330, 250, 70), TextKey = "Resume", OnClick = () => { _currentScreen = GameScreen.Playing; } };
-        _btnPauseRestart = new UIButton { Rect = new Rectangle(625, 435, 250, 70), TextKey = "Restart", OnClick = () => { SaveManager.DeleteSave(); StartNewGame(); } };
+        _btnPauseRestart = new UIButton { Rect = new Rectangle(625, 435, 250, 70), TextKey = "Restart", OnClick = () => RestartCurrentDeal() };
         _btnPauseSettings = new UIButton { Rect = new Rectangle(625, 540, 250, 70), TextKey = "Settings", OnClick = () => { _returnScreen = GameScreen.Paused; _currentScreen = GameScreen.Settings; } };
         _btnPauseMainMenu = new UIButton { Rect = new Rectangle(625, 645, 250, 70), TextKey = "MainMenu", OnClick = () => { SaveGame(); _currentScreen = GameScreen.MainMenu; } };
 

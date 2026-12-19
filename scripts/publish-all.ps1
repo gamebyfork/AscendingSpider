@@ -1,7 +1,8 @@
 
+#requires -Version 7.0
 [CmdletBinding()]
 param(
-    [string]$Version = "0.3.1"
+    [string]$Version = "0.3.3"
 )
 
 $ErrorActionPreference = "Stop"
@@ -9,9 +10,22 @@ $ErrorActionPreference = "Stop"
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $project = Join-Path $repoRoot "src/AscendingSpider/AscendingSpider.csproj"
 $assetsFile = Join-Path (Split-Path $project -Parent) "obj/project.assets.json"
-$releaseRoot = Join-Path $repoRoot "artifacts/release/$Version"
+$artifactRoot = [IO.Path]::GetFullPath((Join-Path $repoRoot "artifacts"))
+$releaseRoot = [IO.Path]::GetFullPath((Join-Path $artifactRoot "release/$Version"))
+$artifactPrefix = $artifactRoot.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+if (-not $releaseRoot.StartsWith($artifactPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Release output must stay under $artifactRoot"
+}
 
-$script:TarExe = $null
+function Assert-ReleasePath {
+    param([Parameter(Mandatory = $true)][string]$Path)
+
+    $fullPath = [IO.Path]::GetFullPath($Path)
+    $releasePrefix = $releaseRoot.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
+    if (-not $fullPath.StartsWith($releasePrefix, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Generated output path escaped the release directory: $fullPath"
+    }
+}
 
 if (-not (Test-Path -LiteralPath $project -PathType Leaf)) {
     throw "Project not found: $project"
@@ -20,83 +34,6 @@ if (-not (Test-Path -LiteralPath $project -PathType Leaf)) {
 if (-not (Get-Command dotnet -ErrorAction SilentlyContinue)) {
     throw ".NET SDK not found. Install the .NET 10 SDK and try again."
 }
-
-# ---------------------------------------------------------------------------
-# Find GNU tar
-# ---------------------------------------------------------------------------
-
-function Find-GnuTar {
-    $candidates = @()
-
-    # First, check tar.exe commands visible through PATH.
-    $commands = Get-Command tar.exe -All -CommandType Application `
-        -ErrorAction SilentlyContinue
-
-    foreach ($command in $commands) {
-        $candidates += $command.Source
-    }
-
-    # Check PATH entries explicitly.
-    foreach ($pathEntry in ($env:PATH -split [IO.Path]::PathSeparator)) {
-        if ([string]::IsNullOrWhiteSpace($pathEntry)) {
-            continue
-        }
-
-        $candidate = Join-Path $pathEntry "tar.exe"
-
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-            $candidates += $candidate
-        }
-    }
-
-    # Common Git for Windows and MSYS2 locations.
-    $knownPaths = @(
-        (Join-Path $env:ProgramFiles "Git/usr/bin/tar.exe"),
-        (Join-Path ${env:ProgramFiles(x86)} "Git/usr/bin/tar.exe"),
-        "C:\msys64\usr\bin\tar.exe",
-        "C:\msys32\usr\bin\tar.exe"
-    )
-
-    foreach ($candidate in $knownPaths) {
-        if (
-            -not [string]::IsNullOrWhiteSpace($candidate) -and
-            (Test-Path -LiteralPath $candidate -PathType Leaf)
-        ) {
-            $candidates += $candidate
-        }
-    }
-
-    $candidates = @(
-        $candidates |
-        Where-Object { $_ } |
-        Select-Object -Unique
-    )
-
-    foreach ($candidate in $candidates) {
-        Write-Host "Checking tar: $candidate"
-
-        $versionOutput = (& $candidate --version 2>&1 | Out-String)
-
-        if (
-            $LASTEXITCODE -eq 0 -and
-            $versionOutput -match "GNU tar"
-        ) {
-            $script:TarExe = $candidate
-            Write-Host "GNU tar found: $candidate" -ForegroundColor Green
-            return
-        }
-    }
-
-    throw @"
-GNU tar was not found.
-
-Install Git for Windows or MSYS2.
-The script needs GNU tar to create a Linux TAR.GZ archive
-with executable permissions preserved.
-"@
-}
-
-Find-GnuTar
 
 # ---------------------------------------------------------------------------
 # Locate native NuGet package directories
@@ -224,6 +161,20 @@ function Copy-MonoGameNativeLibraries {
 # Create Linux launcher
 # ---------------------------------------------------------------------------
 
+function Write-Utf8UnixText {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Content
+    )
+
+    $normalized = $Content.Replace("`r`n", "`n").Replace("`r", "`n")
+    $normalized = $normalized.TrimStart([char[]]@([char]13, [char]10))
+    [IO.File]::WriteAllText($Path, $normalized + "`n", [Text.UTF8Encoding]::new($false))
+}
+
 function Add-LinuxLauncher {
     param(
         [Parameter(Mandatory = $true)]
@@ -241,14 +192,8 @@ export LD_LIBRARY_PATH="$SCRIPT_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 exec "$SCRIPT_DIR/AscendingSpider" "$@"
 '@
 
-    # UTF-8 without BOM: the shebang must be the first bytes of the file.
-    $encoding = New-Object System.Text.UTF8Encoding($false)
-
-    [System.IO.File]::WriteAllText(
-        (Join-Path $Output "run.sh"),
-        $launcher + "`n",
-        $encoding
-    )
+    # UTF-8 without BOM and LF endings keep the shebang usable on Linux.
+    Write-Utf8UnixText -Path (Join-Path $Output "run.sh") -Content $launcher
 }
 
 # ---------------------------------------------------------------------------
@@ -264,142 +209,310 @@ function New-TarGzArchive {
         [string]$Archive
     )
 
-    $archiveDirectory = Split-Path $Archive -Parent
+    Write-TarGzArchive `
+        -Root $Output `
+        -Archive $Archive `
+        -ExecutableFiles @("AscendingSpider", "run.sh")
+}
 
-    $temporaryTar = Join-Path `
-        $archiveDirectory `
-        ([IO.Path]::GetFileName($Archive) + ".tmp.tar")
+function Write-TarGzArchive {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Root,
 
-    $temporaryGzip = "$Archive.tmp"
+        [Parameter(Mandatory = $true)]
+        [string]$Archive,
 
-    foreach ($temporaryFile in @($temporaryTar, $temporaryGzip)) {
-        if (Test-Path -LiteralPath $temporaryFile) {
-            Remove-Item -LiteralPath $temporaryFile -Force
-        }
-    }
+        [string[]]$ExecutableFiles = @()
+    )
 
-    Write-Host "Creating TAR archive..." -ForegroundColor Cyan
+    $rootPath = (Resolve-Path -LiteralPath $Root).Path.TrimEnd([IO.Path]::DirectorySeparatorChar)
+    $archiveStream = [IO.File]::Create($Archive)
+    $gzipStream = [IO.Compression.GZipStream]::new(
+        $archiveStream,
+        [IO.Compression.CompressionLevel]::Optimal,
+        $true)
+    $tarWriter = [System.Formats.Tar.TarWriter]::new(
+        $gzipStream,
+        [System.Formats.Tar.TarEntryFormat]::Pax,
+        $true)
 
     try {
-        # IMPORTANT:
-        # Run GNU tar from inside the publish directory.
-        # This avoids passing Windows paths to tar's -C argument.
-        Push-Location -LiteralPath $Output
+        $items = Get-ChildItem -LiteralPath $rootPath -Force -Recurse |
+            Sort-Object { $_.FullName.Length }, FullName
 
-        try {
-            # Add regular files and directories.
-            # The executable and launcher are added separately
-            # with explicit 0755 permissions.
-            $createArgs = @(
-                "--force-local",
-                "--format=posix",
-                "--mode=go-w,a+rX",
-                "-cf", $temporaryTar,
-                "--exclude=./AscendingSpider",
-                "--exclude=./run.sh",
-                "."
-            )
-
-            & $script:TarExe @createArgs
-
-            if ($LASTEXITCODE -ne 0) {
-                throw "GNU tar failed while creating the TAR archive. Exit code: $LASTEXITCODE"
+        foreach ($item in $items) {
+            $relativePath = [IO.Path]::GetRelativePath($rootPath, $item.FullName).Replace('\', '/')
+            $isDirectory = $item.PSIsContainer
+            $entryName = if ($isDirectory) { "$relativePath/" } else { $relativePath }
+            $entryType = if ($isDirectory) {
+                [System.Formats.Tar.TarEntryType]::Directory
+            }
+            else {
+                [System.Formats.Tar.TarEntryType]::RegularFile
             }
 
-            # Add the Linux executable and launcher with 0755 permissions.
-            $appendArgs = @(
-                "--force-local",
-                "--format=posix",
-                "--mode=0755",
-                "-rf", $temporaryTar,
-                "--",
-                "AscendingSpider",
-                "run.sh"
-            )
+            $entry = [System.Formats.Tar.PaxTarEntry]::new($entryType, $entryName)
+            $entry.Uid = 0
+            $entry.Gid = 0
+            $entry.ModificationTime = [DateTimeOffset]::UnixEpoch
 
-            & $script:TarExe @appendArgs
+            $mode = [IO.UnixFileMode]::UserRead -bor [IO.UnixFileMode]::UserWrite -bor `
+                [IO.UnixFileMode]::GroupRead -bor [IO.UnixFileMode]::OtherRead
 
-            if ($LASTEXITCODE -ne 0) {
-                throw "GNU tar failed while adding executable files. Exit code: $LASTEXITCODE"
+            if ($isDirectory -or $ExecutableFiles -contains $relativePath) {
+                $mode = $mode -bor [IO.UnixFileMode]::UserExecute `
+                    -bor [IO.UnixFileMode]::GroupExecute `
+                    -bor [IO.UnixFileMode]::OtherExecute
             }
 
-            # Verify the archive and executable permissions.
-            $listing = @(
-                & $script:TarExe --force-local -tvf $temporaryTar 2>&1
-            )
+            $entry.Mode = $mode
 
-            if ($LASTEXITCODE -ne 0) {
-                throw "GNU tar failed while verifying the TAR archive. Exit code: $LASTEXITCODE"
+            if (-not $isDirectory) {
+                $entry.DataStream = [IO.File]::OpenRead($item.FullName)
             }
-
-            $executableEntry = $listing | Where-Object {
-                $_ -match '^-rwx\S*\s+.*\sAscendingSpider$'
-            }
-
-            $launcherEntry = $listing | Where-Object {
-                $_ -match '^-rwx\S*\s+.*\srun\.sh$'
-            }
-
-            if (-not $executableEntry) {
-                throw "AscendingSpider does not have executable permissions in the TAR archive."
-            }
-
-            if (-not $launcherEntry) {
-                throw "run.sh does not have executable permissions in the TAR archive."
-            }
-        }
-        finally {
-            Pop-Location
-        }
-
-        # Compress the TAR file using .NET GZipStream.
-        Write-Host "Compressing TAR archive..." -ForegroundColor Cyan
-
-        $sourceStream = [System.IO.File]::OpenRead($temporaryTar)
-
-        try {
-            $destinationStream = [System.IO.File]::Create($temporaryGzip)
 
             try {
-                $gzipStream = [System.IO.Compression.GZipStream]::new(
-                    $destinationStream,
-                    [System.IO.Compression.CompressionLevel]::Optimal
-                )
-
-                try {
-                    $sourceStream.CopyTo($gzipStream)
-                }
-                finally {
-                    $gzipStream.Dispose()
-                }
+                $tarWriter.WriteEntry($entry)
             }
             finally {
-                $destinationStream.Dispose()
+                if ($entry.DataStream -and $entry.DataStream.CanRead) {
+                    $entry.DataStream.Dispose()
+                }
             }
         }
-        finally {
-            $sourceStream.Dispose()
-        }
-
-        # Replace an existing archive only after successful compression.
-        if (Test-Path -LiteralPath $Archive) {
-            Remove-Item -LiteralPath $Archive -Force
-        }
-
-        Move-Item `
-            -LiteralPath $temporaryGzip `
-            -Destination $Archive `
-            -Force
-
-        Write-Host "TAR.GZ archive created: $Archive" -ForegroundColor Green
     }
     finally {
-        foreach ($temporaryFile in @($temporaryTar, $temporaryGzip)) {
-            if (Test-Path -LiteralPath $temporaryFile) {
-                Remove-Item -LiteralPath $temporaryFile -Force
+        $tarWriter.Dispose()
+        $gzipStream.Dispose()
+        $archiveStream.Dispose()
+    }
+}
+
+function Write-ArArchive {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Archive,
+
+        [Parameter(Mandatory = $true)]
+        [object[]]$Members
+    )
+
+    $stream = [IO.File]::Create($Archive)
+    try {
+        $magic = [Text.Encoding]::ASCII.GetBytes("!<arch>`n")
+        $stream.Write($magic, 0, $magic.Length)
+
+        foreach ($member in $Members) {
+            [byte[]]$contents = [IO.File]::ReadAllBytes($member.Path)
+            $header = "{0,-16}{1,-12}{2,-6}{3,-6}{4,-8}{5,-10}" -f `
+                "$($member.Name)/", "0", "0", "0", "100644", $contents.Length
+            $header += [char]0x60 + "`n"
+
+            [byte[]]$headerBytes = [Text.Encoding]::ASCII.GetBytes($header)
+            if ($headerBytes.Length -ne 60) {
+                throw "Invalid ar header length for $($member.Name)."
+            }
+
+            $stream.Write($headerBytes, 0, $headerBytes.Length)
+            $stream.Write($contents, 0, $contents.Length)
+            if (($contents.Length % 2) -ne 0) {
+                $stream.WriteByte(10)
             }
         }
     }
+    finally {
+        $stream.Dispose()
+    }
+}
+
+function New-LinuxDebPackage {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$PublishOutput,
+
+        [Parameter(Mandatory = $true)]
+        [string]$PackagePath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$PackageVersion
+    )
+
+    $stage = Join-Path $releaseRoot ".linux-deb-stage"
+    Assert-ReleasePath -Path $stage
+    if (Test-Path -LiteralPath $stage) {
+        Remove-Item -LiteralPath $stage -Recurse -Force
+    }
+
+    $controlRoot = Join-Path $stage "control"
+    $dataRoot = Join-Path $stage "data"
+    $appRoot = Join-Path $dataRoot "opt/ascending-spider"
+    $binRoot = Join-Path $dataRoot "usr/bin"
+    $desktopRoot = Join-Path $dataRoot "usr/share/applications"
+    New-Item -ItemType Directory -Force -Path $controlRoot, $appRoot, $binRoot, $desktopRoot | Out-Null
+
+    $control = @"
+Package: ascendingspider
+Version: $PackageVersion
+Section: games
+Priority: optional
+Architecture: amd64
+Maintainer: game by fork
+Depends: libc6 (>= 2.28), libgcc-s1, libstdc++6, libgl1, libasound2 | libasound2t64, libpulse0, libx11-6, libxext6, libxrandr2, libxi6, libxcursor1, libxkbcommon0, libudev1
+Description: Spider solitaire game built with MonoGame
+ A desktop Spider solitaire game with one-suit and two-suit play modes.
+"@
+    Write-Utf8UnixText -Path (Join-Path $controlRoot "control") -Content $control
+
+    $postInstall = @'
+#!/bin/sh
+set -e
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications || true
+fi
+exit 0
+'@
+    $postRemove = @'
+#!/bin/sh
+set -e
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database -q /usr/share/applications || true
+fi
+exit 0
+'@
+    Write-Utf8UnixText -Path (Join-Path $controlRoot "postinst") -Content $postInstall
+    Write-Utf8UnixText -Path (Join-Path $controlRoot "postrm") -Content $postRemove
+
+    Copy-Item -Path (Join-Path $PublishOutput "*") -Destination $appRoot -Recurse -Force
+
+    $launcher = @'
+#!/bin/sh
+set -eu
+APP_DIR="/opt/ascending-spider"
+export LD_LIBRARY_PATH="$APP_DIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+exec "$APP_DIR/AscendingSpider" "$@"
+'@
+    Write-Utf8UnixText -Path (Join-Path $binRoot "ascending-spider") -Content $launcher
+
+    $desktopEntry = @'
+[Desktop Entry]
+Type=Application
+Name=Ascending Spider
+Comment=Spider solitaire
+Exec=/usr/bin/ascending-spider
+Icon=applications-games
+Terminal=false
+Categories=Game;CardGame;
+'@
+    Write-Utf8UnixText -Path (Join-Path $desktopRoot "ascending-spider.desktop") -Content $desktopEntry
+
+    $debianBinary = Join-Path $stage "debian-binary"
+    [IO.File]::WriteAllText($debianBinary, "2.0`n", [Text.Encoding]::ASCII)
+    $controlArchive = Join-Path $stage "control.tar.gz"
+    $dataArchive = Join-Path $stage "data.tar.gz"
+    $temporaryPackage = "$PackagePath.tmp"
+    Assert-ReleasePath -Path $temporaryPackage
+
+    try {
+        Write-TarGzArchive -Root $controlRoot -Archive $controlArchive -ExecutableFiles @("postinst", "postrm")
+        Write-TarGzArchive -Root $dataRoot -Archive $dataArchive -ExecutableFiles @(
+            "opt/ascending-spider/AscendingSpider",
+            "usr/bin/ascending-spider")
+
+        Write-ArArchive -Archive $temporaryPackage -Members @(
+            [pscustomobject]@{ Name = "debian-binary"; Path = $debianBinary },
+            [pscustomobject]@{ Name = "control.tar.gz"; Path = $controlArchive },
+            [pscustomobject]@{ Name = "data.tar.gz"; Path = $dataArchive })
+
+        if (Test-Path -LiteralPath $PackagePath) {
+            Remove-Item -LiteralPath $PackagePath -Force
+        }
+        Move-Item -LiteralPath $temporaryPackage -Destination $PackagePath
+    }
+    finally {
+        if (Test-Path -LiteralPath $temporaryPackage) {
+            Remove-Item -LiteralPath $temporaryPackage -Force
+        }
+        if (Test-Path -LiteralPath $stage) {
+            Remove-Item -LiteralPath $stage -Recurse -Force
+        }
+    }
+
+    Write-Host "Linux installer created: $PackagePath" -ForegroundColor Green
+}
+
+function New-WindowsInstaller {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$PortableArchive,
+
+        [Parameter(Mandatory = $true)]
+        [string]$InstallerPath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$PackageVersion
+    )
+
+    $compilerCandidates = @(
+        (Join-Path $env:WINDIR "Microsoft.NET/Framework64/v4.0.30319/csc.exe"),
+        (Join-Path $env:WINDIR "Microsoft.NET/Framework/v4.0.30319/csc.exe")
+    )
+    $compiler = $compilerCandidates |
+        Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+        Select-Object -First 1
+    if (-not $compiler) {
+        throw "The Windows .NET Framework compiler is unavailable."
+    }
+
+    $stage = Join-Path $releaseRoot ".windows-installer-stage"
+    Assert-ReleasePath -Path $stage
+    if (Test-Path -LiteralPath $stage) {
+        Remove-Item -LiteralPath $stage -Recurse -Force
+    }
+    New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+    try {
+        $source = Join-Path $repoRoot "scripts/windows-installer/WindowsInstaller.cs"
+        $stagedInstaller = Join-Path $stage "AscendingSpiderInstaller.exe"
+        $parsedVersion = [version]$PackageVersion
+        $assemblyVersion = if ($parsedVersion.Revision -lt 0) {
+            "$($parsedVersion).0"
+        }
+        else {
+            $parsedVersion.ToString()
+        }
+        $assemblyInfo = Join-Path $stage "AssemblyVersionInfo.cs"
+        $assemblyInfoText = @"
+[assembly: System.Reflection.AssemblyVersion("$assemblyVersion")]
+[assembly: System.Reflection.AssemblyFileVersion("$assemblyVersion")]
+[assembly: System.Reflection.AssemblyInformationalVersion("$PackageVersion")]
+"@
+        [IO.File]::WriteAllText($assemblyInfo, $assemblyInfoText, [Text.UTF8Encoding]::new($false))
+        $compilerArgs = @(
+            "/nologo",
+            "/target:winexe",
+            "/platform:x64",
+            "/out:$stagedInstaller",
+            "/resource:$PortableArchive,AscendingSpider.Payload.zip",
+            "/reference:System.IO.Compression.dll",
+            $source,
+            $assemblyInfo
+        )
+
+        & $compiler @compilerArgs
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $stagedInstaller -PathType Leaf)) {
+            throw "The Windows installer compiler failed (exit code $LASTEXITCODE)."
+        }
+
+        Copy-Item -LiteralPath $stagedInstaller -Destination $InstallerPath -Force
+    }
+    finally {
+        if (Test-Path -LiteralPath $stage) {
+            Remove-Item -LiteralPath $stage -Recurse -Force
+        }
+    }
+
+    Write-Host "Windows installer created: $InstallerPath" -ForegroundColor Green
 }
 
 # ---------------------------------------------------------------------------
@@ -415,7 +528,7 @@ function Publish-Runtime {
         [string]$ExecutableName
     )
 
-    $output = Join-Path $releaseRoot $Rid
+    $output = Join-Path $releaseRoot ".publish-$Rid"
 
     $archiveExtension = if ($Rid -eq "linux-x64") {
         "tar.gz"
@@ -426,7 +539,18 @@ function Publish-Runtime {
 
     $archive = Join-Path `
         $releaseRoot `
-        "AscendingSpider-$Version-$Rid.$archiveExtension"
+        "AscendingSpider-$Version-$Rid-portable.$archiveExtension"
+
+    $installer = if ($Rid -eq "linux-x64") {
+        Join-Path $releaseRoot "AscendingSpider-$Version-linux-x64.deb"
+    }
+    else {
+        Join-Path $releaseRoot "AscendingSpider-$Version-win-x64-setup.exe"
+    }
+
+    Assert-ReleasePath -Path $output
+    Assert-ReleasePath -Path $archive
+    Assert-ReleasePath -Path $installer
 
     # Clean previous output.
     if (Test-Path -LiteralPath $output) {
@@ -437,12 +561,19 @@ function Publish-Runtime {
         Remove-Item -LiteralPath $archive -Force
     }
 
+    if (Test-Path -LiteralPath $installer) {
+        Remove-Item -LiteralPath $installer -Force
+    }
+
     New-Item -ItemType Directory -Force -Path $output | Out-Null
 
     Write-Host "`n=== Publishing $Rid ===" -ForegroundColor Cyan
 
     $publishArgs = @(
         "publish",
+        "--disable-build-servers",
+        "-m:1",
+        "-nr:false",
         $project,
         "--configuration", "Release",
         "--runtime", $Rid,
@@ -461,6 +592,9 @@ function Publish-Runtime {
         "-p:PublishReadyToRun=false",
         "-p:TieredCompilation=false",
         "-p:UseAppHost=true",
+        "-p:NuGetAudit=false",
+        "-p:RestoreIgnoreFailedSources=true",
+        "-p:RestoreRetryCount=0",
         "-p:DebugType=None",
         "-p:DebugSymbols=false"
     )
@@ -506,21 +640,33 @@ function Publish-Runtime {
         New-TarGzArchive `
             -Output $output `
             -Archive $archive
+
+        New-LinuxDebPackage `
+            -PublishOutput $output `
+            -PackagePath $installer `
+            -PackageVersion $Version
     }
     else {
-        # Windows release is distributed as ZIP.
+        # Portable users can extract the ZIP without installing the game.
         Compress-Archive `
             -Path (Join-Path $output "*") `
             -DestinationPath $archive `
             -CompressionLevel Optimal
+
+        New-WindowsInstaller `
+            -PortableArchive $archive `
+            -InstallerPath $installer `
+            -PackageVersion $Version
     }
 
     Write-Host ""
+    Remove-Item -LiteralPath $output -Recurse -Force
+
     Write-Host "Runtime: $Rid" -ForegroundColor Cyan
-    Write-Host "Executable: $executable" -ForegroundColor Green
     Write-Host "Native dependencies: verified"
     Write-Host "Content assets: $xnbCount XNB file(s)"
     Write-Host "Archive: $archive" -ForegroundColor Green
+    Write-Host "Installer: $installer" -ForegroundColor Green
 }
 
 # ---------------------------------------------------------------------------
@@ -541,5 +687,5 @@ Write-Host ""
 Write-Host "Release packages created in: $releaseRoot" -ForegroundColor Green
 
 Write-Host ""
-Write-Host "Windows: extract the ZIP and run AscendingSpider.exe"
-Write-Host "Linux: extract the TAR.GZ and run ./run.sh"
+Write-Host "Windows: install with the Setup EXE or extract the portable ZIP."
+Write-Host "Linux: install the DEB package or extract the TAR.GZ and run ./run.sh."

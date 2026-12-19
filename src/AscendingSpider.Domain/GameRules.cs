@@ -65,6 +65,9 @@ public static class GameRules
 
         var cards = pile.Cards;
         int start = cards.Count - 13;
+        if (start < pile.FaceDownCount)
+            return false;
+
         Suit suit = cards[start].Suit;
 
         for (int i = 0; i < 13; i++)

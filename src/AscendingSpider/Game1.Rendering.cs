@@ -77,6 +77,7 @@ public partial class Game1
         switch (_currentScreen) {
             case GameScreen.MainMenu: DrawMainMenu(mouseState, gameTime); break;
             case GameScreen.NewGameSetup: DrawNewGameMenu(mouseState); break;
+            case GameScreen.SuitChoice: DrawSuitChoiceScreen(mouseState, gameTime); break;
             case GameScreen.Settings: DrawSettingsMenu(mouseState); break;
             case GameScreen.Achievements: DrawAchievementsMenu(mouseState, gameTime); break;
             case GameScreen.Leaderboard: DrawLeaderboard(mouseState); break;
@@ -168,7 +169,7 @@ public partial class Game1
 
     private void DrawGenerating(GameTime gameTime, MouseState mouse)
     {
-        string label = Localization.Get("Loading");
+        string label = Localization.Get("Generating");
         float scale = _fontScale * 1.0f;
         float time = (float)gameTime.TotalGameTime.TotalSeconds;
 
@@ -195,7 +196,7 @@ public partial class Game1
 
         for (int i = 0; i < 3; i++)
         {
-            // Каждая точка по очереди подпрыгивает и увеличивается.
+            // Animate each dot with a staggered bounce and scale.
             float phase = time * 4.5f - i * 0.9f;
             float wave = (float)Math.Sin(phase);
 
@@ -217,6 +218,12 @@ public partial class Game1
                 SpriteEffects.None,
                 0f);
         }
+
+        string cancelHint = Localization.Get("PressEscToCancel");
+        Vector2 cancelSize = _font.MeasureString(cancelHint) * (scale * 0.72f);
+        _spriteBatch.DrawString(_font, cancelHint,
+            new Vector2((1500f - cancelSize.X) / 2f, 520f),
+            Color.LightGray, 0f, Vector2.Zero, scale * 0.72f, SpriteEffects.None, 0f);
     }
 
 
@@ -449,11 +456,55 @@ public partial class Game1
         ThemePalette palette = GetThemePalette();
         DrawPanel(new Rectangle(420, 125, 660, 735), palette.Panel, palette.Accent, 0.94f);
         DrawScreenHeading("NewGame", 145, 0.9f);
-        _selectorSuit.Draw(_spriteBatch, _pixel, _font, mouse, palette.Panel, palette.PanelAccent);
+        _selectorSuitCount.Draw(_spriteBatch, _pixel, _font, mouse, palette.Panel, palette.PanelAccent);
         _selectorDifficulty.Draw(_spriteBatch, _pixel, _font, mouse, palette.Panel, palette.PanelAccent);
         _selectorMode.Draw(_spriteBatch, _pixel, _font, mouse, palette.Panel, palette.PanelAccent);
+        if (!string.IsNullOrEmpty(_generationErrorKey))
+            DrawCenteredTextRaw(Localization.Get(_generationErrorKey), 577, Color.OrangeRed, 0.62f);
         _btnStart.Draw(_spriteBatch, _pixel, _font, _fontItalic, mouse);
         _btnBackNewGame.Draw(_spriteBatch, _pixel, _font, _fontItalic, mouse);
+    }
+
+    private void DrawSuitChoiceScreen(MouseState mouse, GameTime gameTime)
+    {
+        ThemePalette palette = GetThemePalette();
+        DrawPanel(new Rectangle(270, 230, 960, 540), palette.Panel, palette.Accent, 0.96f);
+        DrawScreenHeading("ChooseSuit", 270, 0.9f);
+
+        for (int suitIndex = 0; suitIndex < _suitChoiceHover.Length; suitIndex++)
+        {
+            float scale = 1f + _suitChoiceHover[suitIndex] * 0.09f;
+            Rectangle cardRect = GetSuitChoiceCardRect(suitIndex, scale);
+            DrawSuitChoiceCard((Suit)suitIndex, cardRect,
+                suitIndex == _hoveredSuitChoice, gameTime);
+        }
+
+        _btnBackSuitChoice.Draw(_spriteBatch, _pixel, _font, _fontItalic, mouse);
+    }
+
+    private int GetHoveredSuitChoice(Point position)
+    {
+        for (int suitIndex = 0; suitIndex < _suitChoiceHover.Length; suitIndex++)
+        {
+            if (GetSuitChoiceCardRect(suitIndex).Contains(position))
+                return suitIndex;
+        }
+
+        return -1;
+    }
+
+    private static Rectangle GetSuitChoiceCardRect(int suitIndex, float scale = 1f)
+    {
+        const float cardSpacing = 215f;
+        const int baseY = 400;
+        float centerX = 750f + (suitIndex - 1.5f) * cardSpacing;
+        int width = (int)MathF.Round(CardWidth * scale);
+        int height = (int)MathF.Round(CardHeight * scale);
+        return new Rectangle(
+            (int)MathF.Round(centerX - width * 0.5f),
+            baseY + (CardHeight - height) / 2,
+            width,
+            height);
     }
 
     private void DrawSettingsMenu(MouseState mouse)
@@ -542,6 +593,14 @@ public partial class Game1
         if (_gameState.Mode == GameMode.Blitz && _gameTimeSeconds <= 30) timeColor = Color.Red;
         Vector2 timeSize = _font.MeasureString(timeText) * _fontScale; 
         _spriteBatch.DrawString(_font, timeText, new Vector2((1500 - timeSize.X) / 2, 15), timeColor, 0f, Vector2.Zero, _fontScale, SpriteEffects.None, 0f);
+
+        if (_gameState.SuitCount > 1)
+        {
+            const string suitCountKey = "2Suits";
+            string suitLabel = $"{Localization.Get("Suits")}: {Localization.Get(suitCountKey)}";
+            _spriteBatch.DrawString(_font, suitLabel, new Vector2(50, 15), Color.Gold,
+                0f, Vector2.Zero, _fontScale, SpriteEffects.None, 0f);
+        }
 
         if (_gameState.Mode == GameMode.Endless) {
             string loopsText = $"{Localization.Get("Loops")}: {_gameState.EndlessLoops}";

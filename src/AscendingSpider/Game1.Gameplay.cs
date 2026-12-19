@@ -18,146 +18,125 @@ public partial class Game1
 {
     private void UpdateContinueButton() => _btnContinue.IsEnabled = SaveManager.HasSave();
 
-    private void StartNewGame()
+    private void UpdateSuitCountControl()
     {
+        bool supportsMultipleSuits = _selectorMode.SelectedIndex != (int)GameMode.Endless;
+        _selectorSuitCount.IsEnabled = supportsMultipleSuits;
+        if (!supportsMultipleSuits)
+            _selectorSuitCount.SelectedIndex = 0;
+    }
+
+    private int GetSelectedSuitCount()
+        => _selectorMode.SelectedIndex == (int)GameMode.Endless
+            ? 1
+            : _selectorSuitCount.SelectedIndex == 1 ? 2 : 1;
+
+    private void ContinueFromNewGameSetup()
+    {
+        _generationErrorKey = string.Empty;
+        if (GetSelectedSuitCount() == 1)
+        {
+            _hoveredSuitChoice = -1;
+            Array.Clear(_suitChoiceHover, 0, _suitChoiceHover.Length);
+            _currentScreen = GameScreen.SuitChoice;
+            return;
+        }
+
+        StartNewGame(Suit.Spades);
+    }
+
+    private void StartNewGame(Suit selectedSuit)
+    {
+        CancelDealGeneration();
         ClearHintState();
-        SaveManager.DeleteSave(); UpdateContinueButton();
-        _currentSuit = (Suit)Math.Clamp(_selectorSuit.SelectedIndex, 0, 3);
+        SaveManager.DeleteSave();
+        UpdateContinueButton();
+        _generationErrorKey = string.Empty;
+        _currentSuit = selectedSuit;
         _currentDifficulty = _selectorDifficulty.SelectedIndex;
-        // One-suit difficulty is controlled only by the number of hidden cards.
         _faceDownPerColumn = _currentDifficulty switch { 0 => 2, 1 => 3, 2 => 5, _ => 3 };
         _currentMode = (GameMode)_selectorMode.SelectedIndex;
-        
-        _usedUndoThisGame = false; _usedHintThisGame = false;
+        int suitCount = GetSelectedSuitCount();
+
+        _usedUndoThisGame = false;
+        _usedHintThisGame = false;
         _currentScreen = GameScreen.Generating;
-        int faceDownLocal = _faceDownPerColumn; var modeLocal = _currentMode; var suitLocal = _currentSuit;
-        _dealGenerationTask = Task.Run(() => GenerateSolvableParallel(faceDownLocal, modeLocal, selectedSuit: suitLocal));
+        int faceDown = _faceDownPerColumn;
+        GameMode mode = _currentMode;
+        Suit dealSuit = _currentSuit;
+        _dealGenerationCancellation = new CancellationTokenSource();
+        CancellationToken cancellationToken = _dealGenerationCancellation.Token;
+        _dealGenerationTask = Task.Run(() => SpiderDealGenerator.GenerateCertifiedDeal(
+            suitCount,
+            faceDown,
+            mode,
+            dealSuit,
+            cancellationToken).Deal);
     }
 
-    private GameState GenerateSolvableParallel(
-        int faceDown,
-        GameMode mode,
-        int maxSeconds = 35,
-        Suit selectedSuit = Suit.Spades)
+    private void UpdateSuitChoice(GameTime gameTime, MouseState mouseState)
     {
-        // Endless has no terminal win condition, so its initial deal cannot be
-        // certified by the standard Spider solver.
-        if (mode == GameMode.Endless)
+        _btnBackSuitChoice.Update(mouseState, _previousMouseState, _clickSound, _hoverButtonSound);
+        if (_currentScreen != GameScreen.SuitChoice)
+            return;
+
+        int hoveredSuit = GetHoveredSuitChoice(mouseState.Position);
+        if (hoveredSuit != _hoveredSuitChoice)
         {
-            return DeckFactory.Deal(faceDown, new Random(), mode, selectedSuit: selectedSuit);
+            if (hoveredSuit >= 0)
+                _hoverCardSound.Play();
+            _hoveredSuitChoice = hoveredSuit;
         }
 
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(maxSeconds));
-
-        GameState? solvedDeal = null;
-        GameState? bestUnknownDeal = null;
-        int bestUnknownScore = int.MaxValue;
-        int bestUnknownStates = -1;
-        object resultLock = new();
-
-        // Keep CPU and memory use bounded for older integrated-GPU/CPU systems.
-        int threadCount = Math.Max(1, Math.Min(Environment.ProcessorCount, 2));
-        const int maxStates = 150_000;
-
-        try
+        float deltaTime = (float)gameTime.ElapsedGameTime.TotalSeconds;
+        float blend = 1f - MathF.Exp(-deltaTime * 14f);
+        for (int suitIndex = 0; suitIndex < _suitChoiceHover.Length; suitIndex++)
         {
-            Parallel.For(
-                0,
-                threadCount,
-                new ParallelOptions
-                {
-                    CancellationToken = cts.Token,
-                    MaxDegreeOfParallelism = threadCount
-                },
-                workerIndex =>
-                {
-                    var solver = new SpiderSolver();
-                    var rng = new Random(HashCode.Combine(
-                        Environment.TickCount,
-                        workerIndex,
-                        Guid.NewGuid().GetHashCode()));
-
-                    while (!cts.Token.IsCancellationRequested)
-                    {
-                        cts.Token.ThrowIfCancellationRequested();
-
-                        GameState candidate = DeckFactory.Deal(faceDown, rng, mode, selectedSuit: selectedSuit);
-
-                        SolverSearchResult search;
-                        try
-                        {
-                            search = solver.SolveDetailed(candidate, maxStates, cts.Token);
-                        }
-                        catch (OperationCanceledException)
-                        {
-                            return;
-                        }
-
-                        if (search.Status == SolvabilityStatus.Solvable)
-                        {
-                            lock (resultLock)
-                            {
-                                if (solvedDeal == null)
-                                    solvedDeal = candidate.Clone();
-                            }
-
-                            cts.Cancel();
-                            return;
-                        }
-
-                        if (search.Status == SolvabilityStatus.Unsolvable)
-                        {
-                            // This candidate was exhaustively searched. It is
-                            // safe to discard; unlike Unknown, this is a proof.
-                            continue;
-                        }
-
-                        // The state/time budget was reached. Keep the strongest
-                        // partial candidate, but never label it as solved or
-                        // proven impossible.
-                        lock (resultLock)
-                        {
-                            bool isBetter =
-                                search.BestHeuristicScore < bestUnknownScore
-                                || (search.BestHeuristicScore == bestUnknownScore
-                                    && search.StatesChecked > bestUnknownStates);
-
-                            if (isBetter)
-                            {
-                                bestUnknownDeal = candidate.Clone();
-                                bestUnknownScore = search.BestHeuristicScore;
-                                bestUnknownStates = search.StatesChecked;
-                            }
-                        }
-                    }
-                });
-        }
-        catch (OperationCanceledException)
-        {
-            // Expected when a certified deal is found or the overall time limit expires.
-        }
-        catch (AggregateException)
-        {
-            // Parallel.For may wrap cancellation in AggregateException.
+            float target = suitIndex == _hoveredSuitChoice ? 1f : 0f;
+            _suitChoiceHover[suitIndex] = MathHelper.Lerp(_suitChoiceHover[suitIndex], target, blend);
         }
 
-        lock (resultLock)
+        if (_hoveredSuitChoice >= 0
+            && mouseState.LeftButton == ButtonState.Released
+            && _previousMouseState.LeftButton == ButtonState.Pressed)
         {
-            if (solvedDeal != null)
-                return solvedDeal;
-
-            if (bestUnknownDeal != null)
-                return bestUnknownDeal;
+            _clickSound.Play();
+            StartNewGame((Suit)_hoveredSuitChoice);
         }
-
-        // No candidate was proven solvable within the time budget. Use a fresh
-        // deal rather than blocking the UI or claiming it is unsolvable.
-        return DeckFactory.Deal(faceDown, new Random(), mode, selectedSuit: selectedSuit);
     }
 
+    private void CancelDealGeneration()
+    {
+        CancellationTokenSource? cancellation = _dealGenerationCancellation;
+        Task<GameState>? task = _dealGenerationTask;
+        cancellation?.Cancel();
+        _dealGenerationCancellation = null;
+        _dealGenerationTask = null;
+
+        if (cancellation == null)
+            return;
+        if (task == null || task.IsCompleted)
+        {
+            cancellation.Dispose();
+            return;
+        }
+
+        _ = task.ContinueWith(
+            completed =>
+            {
+                _ = completed.Exception;
+                cancellation.Dispose();
+            },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private void RestartCurrentDeal() => StartNewGame(_currentSuit);
     private void ApplyGeneratedDeal(GameState generated)
     {
         _gameState = generated;
+        MarkProgressCheckDirty();
 
         GameEngine.Reset();
         _undoStack.Clear();
@@ -215,17 +194,18 @@ public partial class Game1
     {
         var loaded = SaveManager.Load();
         if (loaded.HasValue) {
-            // Продолжение восстанавливает уже разложенную партию без анимации раздачи.
-            // Считаем однократный звук раздачи уже использованным для этой сессии.
+            // Resume the dealt board directly and avoid replaying the deal sound.
             _dealDistSoundInstance?.Stop();
             _dealDistSoundStarted = true;
 
             _gameState = loaded.Value.State;
+            MarkProgressCheckDirty();
             _currentSuit = _gameState.SelectedSuit;
             _currentMode = _gameState.Mode;
             _selectorMode.SelectedIndex = (int)_currentMode;
-            _selectorSuit.SelectedIndex = (int)_currentSuit;
             _faceDownPerColumn = loaded.Value.FaceDownPerColumn;
+            _selectorSuitCount.SelectedIndex = _gameState.SuitCount == 2 ? 1 : 0;
+            UpdateSuitCountControl();
             _currentDifficulty = _faceDownPerColumn switch { 2 => 0, 3 => 1, _ => 2 };
             _selectorDifficulty.SelectedIndex = _currentDifficulty;
             GameEngine.Reset(); _undoStack.Clear(); _animations.Clear(); _hiddenCards.Clear(); _flipAnims.Clear(); _particles.Clear();
@@ -254,8 +234,7 @@ public partial class Game1
             _winConfettiTimer = 0f;
             _usedUndoThisGame = loaded.Value.UsedUndoThisGame;
             _usedHintThisGame = loaded.Value.UsedHintThisGame;
-            // Старые сохранения без этого поля считаются неподходящими для
-            // достижения: по ним невозможно достоверно узнать историю ходов.
+            // Legacy saves lack enough history to preserve achievement eligibility.
             RefreshCardBackSelector();
         }
     }
@@ -283,7 +262,4 @@ public partial class Game1
             UpdateContinueButton();
         }
     }
-
-    // Hint search and result handling live in Game1.Hints.cs.
-
 }

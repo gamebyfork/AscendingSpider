@@ -7,6 +7,7 @@ using Microsoft.Xna.Framework.Audio;
 using Microsoft.Xna.Framework.Content;
 using Microsoft.Xna.Framework.Graphics;
 using Microsoft.Xna.Framework.Input;
+using System.Threading.Tasks;
 using AscendingSpider.Domain;
 
 namespace AscendingSpider;
@@ -55,11 +56,19 @@ public partial class Game1
             if (_currentScreen == GameScreen.Playing && !_gameState.IsWon && !IsGameStuck()) { 
                 _currentScreen = GameScreen.Paused; 
             }
+            else if (_currentScreen == GameScreen.Generating) {
+                CancelDealGeneration();
+                _currentScreen = GameScreen.NewGameSetup;
+            }
+            else if (_currentScreen == GameScreen.SuitChoice) {
+                _hoveredSuitChoice = -1;
+                _currentScreen = GameScreen.NewGameSetup;
+            }
             else if (_currentScreen == GameScreen.Paused) {
                 _currentScreen = GameScreen.Playing;
             }
             else if (_currentScreen == GameScreen.MainMenu) Exit();
-            else if (_currentScreen != GameScreen.Generating) _currentScreen = GameScreen.MainMenu;
+            else _currentScreen = GameScreen.MainMenu;
         }
         if (_currentScreen == GameScreen.Playing && _isGameActive && !_showTutorial) {
             if (kState.IsKeyDown(Keys.Z) && !_previousKeyboardState.IsKeyDown(Keys.Z)) PerformUndo();
@@ -78,23 +87,37 @@ public partial class Game1
                 _btnSettings.Update(mouseState, _previousMouseState, _clickSound, _hoverButtonSound); 
                 _btnExit.Update(mouseState, _previousMouseState, _clickSound, _hoverButtonSound); 
                 break;
-            case GameScreen.NewGameSetup: _selectorSuit.Update(mouseState, _previousMouseState, _clickSound, _hoverButtonSound); _selectorDifficulty.Update(mouseState, _previousMouseState, _clickSound, _hoverButtonSound); _selectorMode.Update(mouseState, _previousMouseState, _clickSound, _hoverButtonSound); _btnStart.Update(mouseState, _previousMouseState, _clickSound, _hoverButtonSound); _btnBackNewGame.Update(mouseState, _previousMouseState, _clickSound, _hoverButtonSound); break;
+            case GameScreen.NewGameSetup:
+                _selectorSuitCount.Update(mouseState, _previousMouseState, _clickSound, _hoverButtonSound);
+                _selectorDifficulty.Update(mouseState, _previousMouseState, _clickSound, _hoverButtonSound);
+                _selectorMode.Update(mouseState, _previousMouseState, _clickSound, _hoverButtonSound);
+                _btnStart.Update(mouseState, _previousMouseState, _clickSound, _hoverButtonSound);
+                _btnBackNewGame.Update(mouseState, _previousMouseState, _clickSound, _hoverButtonSound);
+                break;
+            case GameScreen.SuitChoice:
+                UpdateSuitChoice(gameTime, mouseState);
+                break;
             case GameScreen.Settings: _selectorLanguage.Update(mouseState, _previousMouseState, _clickSound, _hoverButtonSound); _sliderVolume.Update(mouseState, _previousMouseState); _selectorTableStyle.Update(mouseState, _previousMouseState, _clickSound, _hoverButtonSound); _selectorCardBack.Update(mouseState, _previousMouseState, _clickSound, _hoverButtonSound); _btnResetStats.Update(mouseState, _previousMouseState, _clickSound, _hoverButtonSound); _btnBackSettings.Update(mouseState, _previousMouseState, _clickSound, _hoverButtonSound); break;
             case GameScreen.Achievements: _btnBackAchievements.Update(mouseState, _previousMouseState, _clickSound, _hoverButtonSound); break;
             case GameScreen.Leaderboard: _btnBackLeaderboard.Update(mouseState, _previousMouseState, _clickSound, _hoverButtonSound); break;
             case GameScreen.Generating:
                 if (_dealGenerationTask != null && _dealGenerationTask.IsCompleted) {
-                    GameState generated;
-                    try
-                    {
-                        generated = _dealGenerationTask.Result;
-                    }
-                    catch
-                    {
-                        generated = DeckFactory.Deal(_faceDownPerColumn, new Random(), _currentMode, selectedSuit: _currentSuit);
-                    }
+                    Task<GameState> completedTask = _dealGenerationTask;
                     _dealGenerationTask = null;
-                    ApplyGeneratedDeal(generated);
+                    _dealGenerationCancellation?.Dispose();
+                    _dealGenerationCancellation = null;
+
+                    if (completedTask.IsCanceled) {
+                        _currentScreen = GameScreen.NewGameSetup;
+                    }
+                    else if (completedTask.IsFaulted) {
+                        _ = completedTask.Exception;
+                        _generationErrorKey = "DealGenerationFailed";
+                        _currentScreen = GameScreen.NewGameSetup;
+                    }
+                    else {
+                        ApplyGeneratedDeal(completedTask.Result);
+                    }
                 }
                 break;
             case GameScreen.Playing: UpdatePlaying(gameTime, mouseState); break;
@@ -306,7 +329,10 @@ public partial class Game1
                     int previousTotalCompleted = _gameState.TotalCompletedSequences;
                     int previousEndlessLoops = _gameState.EndlessLoops;
                     ClearHintState();
-                    GameEngine.TryDealFromStock(_gameState);
+                    bool dealt = GameEngine.TryDealFromStock(_gameState);
+                    if (dealt)
+                        AdvanceCertifiedSolution(new Move(-1, -1, -1));
+                    MarkProgressCheckDirty();
                     _dealCollectSound.Play();
 
                     if (_gameState.TotalCompletedSequences > previousTotalCompleted)
@@ -382,6 +408,8 @@ public partial class Game1
             int cardsMoved = GameRules.GetSequenceEnd(stateBefore.Tableau[_dragFromColumn], _dragFromIndex) - _dragFromIndex + 1;
             bool success = GameEngine.TryMove(_gameState, _dragFromColumn, _dragFromIndex, bestCol);
             if (success) {
+                AdvanceCertifiedSolution(new Move(_dragFromColumn, _dragFromIndex, bestCol));
+                MarkProgressCheckDirty();
                 ClearHintState();
                 _undoStack.Add(stateBefore);
                 if (_undoStack.Count > 30) _undoStack.RemoveAt(0);

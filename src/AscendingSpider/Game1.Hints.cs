@@ -10,11 +10,14 @@ using Microsoft.Xna.Framework.Content;
 using Microsoft.Xna.Framework.Graphics;
 using Microsoft.Xna.Framework.Input;
 using AscendingSpider.Domain;
+using AscendingSpider.Solver;
 
 namespace AscendingSpider;
 
 public partial class Game1
 {
+    private const double SpeedrunnerTimeLimitSeconds = 180.0;
+
     private void ClearHintState(bool clearMessage = true)
     {
         _hintState = HintState.None;
@@ -74,95 +77,48 @@ public partial class Game1
     {
         _hintCandidates.Clear();
 
-        for (int sourceColumn = 0; sourceColumn < state.Tableau.Count; sourceColumn++)
+        if (state.CertifiedSolutionIndex >= 0
+            && state.CertifiedSolutionIndex < state.CertifiedSolution.Count)
         {
-            var source = state.Tableau[sourceColumn];
-            if (source.Count == 0 || source.FaceDownCount >= source.Count)
-                continue;
+            Move nextMove = state.CertifiedSolution[state.CertifiedSolutionIndex];
+            GameState check = state.Clone();
+            bool isLegal = nextMove.FromColumn < 0
+                ? GameEngine.TryDealFromStock(check)
+                : GameEngine.TryMove(check, nextMove.FromColumn, nextMove.FromIndex, nextMove.ToColumn);
 
-            int sourceEnd = source.Count - 1;
-            int sourceStart = sourceEnd;
-            while (sourceStart > source.FaceDownCount)
+            if (isLegal)
             {
-                Card lower = source.Cards[sourceStart - 1];
-                Card upper = source.Cards[sourceStart];
-                if (lower.Suit != upper.Suit || (int)lower.Rank != (int)upper.Rank + 1)
-                    break;
-                sourceStart--;
+                _hintCandidates.Add(new HintCandidate(nextMove, nextMove.FromColumn < 0, 0));
+                return;
             }
 
-            if (!GameRules.CanPickUp(source, sourceStart))
-                continue;
-
-            int sourceLength = sourceEnd - sourceStart + 1;
-            Card movingCard = source.Cards[sourceStart];
-            bool revealsFaceDown = sourceStart > 0
-                && sourceStart - 1 < source.FaceDownCount;
-
-            for (int targetColumn = 0; targetColumn < state.Tableau.Count; targetColumn++)
-            {
-                if (targetColumn == sourceColumn)
-                    continue;
-
-                var target = state.Tableau[targetColumn];
-                int score;
-                if (target.IsEmpty)
-                {
-                    // Do not recommend moving a whole column into
-                    // another empty column: it only relocates the same stack.
-                    if (sourceStart == 0)
-                        continue;
-                    score = 5;
-                }
-                else
-                {
-                    if (!GameRules.CanPlaceOn(movingCard, target.TopCard))
-                        continue;
-
-                    int targetRunStart = GetTrailingHintRunStart(target);
-                    int targetRunLength = target.Count - targetRunStart;
-                    Card targetRunFirst = target.Cards[targetRunStart];
-                    score = 30 + targetRunLength + sourceLength;
-
-                    if (targetRunFirst.Rank == Rank.King && source.TopCard.Rank == Rank.Ace)
-                        score += 300;
-                    if (sourceStart == 0)
-                        score += 60;
-                }
-
-                if (revealsFaceDown)
-                    score += 100;
-
-                _hintCandidates.Add(new HintCandidate(
-                    new Move(sourceColumn, sourceStart, targetColumn), false, score));
-            }
+            state.CertifiedSolution = Array.Empty<Move>();
+            state.CertifiedSolutionIndex = 0;
         }
 
-        // LINQ ordering is stable, preserving score order and natural
-        // source/target column order for equal scores.
-        List<HintCandidate> ordered = _hintCandidates
-            .OrderByDescending(candidate => candidate.Score)
-            .ToList();
-        _hintCandidates.Clear();
-        _hintCandidates.AddRange(ordered);
-
-        // Stock is intentionally the final recommendation.
-        if (GameEngine.CanDealFromStock(state))
-            _hintCandidates.Add(new HintCandidate(new Move(-1, -1, -1), true, -1));
+        var solver = new SpiderSolver();
+        foreach (HintSearchResult result in solver.FindInstantHintCandidates(state))
+        {
+            _hintCandidates.Add(new HintCandidate(
+                result.Move,
+                result.IsStockDeal,
+                -result.Score));
+        }
     }
 
-    private static int GetTrailingHintRunStart(AscendingSpider.Domain.Pile pile)
+    private void AdvanceCertifiedSolution(Move playedMove)
     {
-        int start = pile.Count - 1;
-        while (start > pile.FaceDownCount)
+        if (_gameState.CertifiedSolutionIndex >= _gameState.CertifiedSolution.Count)
+            return;
+
+        if (_gameState.CertifiedSolution[_gameState.CertifiedSolutionIndex] == playedMove)
         {
-            Card lower = pile.Cards[start - 1];
-            Card upper = pile.Cards[start];
-            if (lower.Suit != upper.Suit || (int)lower.Rank != (int)upper.Rank + 1)
-                break;
-            start--;
+            _gameState.CertifiedSolutionIndex++;
+            return;
         }
-        return start;
+
+        _gameState.CertifiedSolution = Array.Empty<Move>();
+        _gameState.CertifiedSolutionIndex = 0;
     }
 
     private string GetHintBoardFingerprint(GameState state)
@@ -191,7 +147,7 @@ public partial class Game1
         // first-win achievements. If multiple achievements unlock together, its
         // notification could be delayed long enough to be missed on the result screen.
         // Queue it first so the player sees the Speedrunner toast immediately.
-        if (!SaveManager.Settings.AchSpeedrun && GetElapsedGameTimeSeconds() < 300)
+        if (!SaveManager.Settings.AchSpeedrun && GetElapsedGameTimeSeconds() < SpeedrunnerTimeLimitSeconds)
         {
             SaveManager.Settings.AchSpeedrun = true;
             _achievementQueue.Enqueue("AchSpeedrun");
